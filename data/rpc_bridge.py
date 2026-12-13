@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""AI SLOP AHEAD"""
+
 """rpc_bridge.py - push lust's published CS2 state to Discord Rich Presence.
 
 The Lua side (discord_presence.lua) writes
@@ -65,8 +67,12 @@ _KERNEL32.QueryFullProcessImageNameW.restype = ctypes.c_int
 _KERNEL32.CloseHandle.argtypes = (ctypes.c_void_p,)
 
 _MUTEX = None
+_WATCH_MUTEX = None
 PID_FILE = os.path.join(tempfile.gettempdir(), "lust_discord_presence.pid")
+WATCH_PID_FILE = os.path.join(tempfile.gettempdir(), "lust_discord_presence_watch.pid")
 STARTUP_ENTRY = "LustDiscordPresence.vbs"
+WATCH_IDLE_GRACE = 20.0       # seconds inactive before the bridge is stopped
+WATCH_RETRY_SECONDS = 30.0    # spawn backoff if the bridge exits immediately
 
 # Your Discord application: used only to source the logo (its app icon).
 APP_ID = "1581415531062497363"
@@ -80,12 +86,14 @@ USE_GAME_APP_ID = False
 # Header name shown for the activity; empty uses the application's own name.
 ACTIVITY_NAME = "Counter-Strike 2"
 
-# Small image: a padded, square version of the lust.rip mark. Discord crops the
-# small image to a circle, and the original 91x120 artwork lost its top and
-# bottom; this copy is the same mark scaled to 76% on a transparent 256x256
-# canvas, so the whole logo fits inside the circle. Generated from
-# https://lust.rip/data/styles/2/brand/lr-mark.webp (see lust_small.png).
-LOGO_URL = "https://files.catbox.moe/26mrc3.png"
+# Small image: the padded lust.rip mark, hosted in the project repo. Discord
+# crops the small-image slot to a circle, and the original 91x120 artwork lost
+# its top and bottom; this copy is the mark at 76% on a transparent 256x256
+# canvas, so the whole logo fits. The same file is copied/downloaded into the
+# data folder as lust_small.png.
+REPO_BASE = ("https://raw.githubusercontent.com/halibaes/"
+             "lust.rip-discord-rich-presence/main/data")
+LOGO_URL = f"{REPO_BASE}/lust_small.png"
 LOGO_FORMAT = "webp"          # app-icon format from Discord's CDN: webp, png or jpg
 LOGO_TEXT = "lust.rip"        # hover text on the small image
 
@@ -559,6 +567,10 @@ def build_activity(state, logo="", game_logo=""):
     details = ""
     if show_name:
         details = (state.get("name") or "").strip() or "lust user"
+        if show_uid and uid > 0:
+            details += f" (UID {uid})"
+    elif show_uid and uid > 0:
+        details = f"UID {uid}"
 
     parts = []
     if show_map:
@@ -566,8 +578,6 @@ def build_activity(state, logo="", game_logo=""):
             parts.append("Playing " + map_name + (f" · {mode_name}" if mode_name else ""))
         else:
             parts.append("In the menus")
-    if show_uid and uid > 0:
-        parts.append(f"UID {uid}")
 
     activity = {"buttons": [{"label": BUTTON_LABEL, "url": BUTTON_URL}]}
     if ACTIVITY_NAME:
@@ -615,36 +625,91 @@ def acquire_single_instance():
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
-def _read_pid():
+def _read_pid_file(path):
     try:
-        with open(PID_FILE, "r", encoding="ascii") as fh:
+        with open(path, "r", encoding="ascii") as fh:
             return int(fh.read().strip())
     except (OSError, ValueError):
         return 0
 
 
-def _write_pid():
+def _write_pid_file(path):
     try:
-        with open(PID_FILE, "w", encoding="ascii") as fh:
+        with open(path, "w", encoding="ascii") as fh:
             fh.write(str(os.getpid()))
     except OSError:
         pass
-    atexit.register(_clear_pid)
+    atexit.register(_clear_pid_file, path)
+
+
+def _clear_pid_file(path):
+    if _read_pid_file(path) != os.getpid():
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _remove_pid_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _read_pid():
+    return _read_pid_file(PID_FILE)
+
+
+def _write_pid():
+    _write_pid_file(PID_FILE)
 
 
 def _clear_pid():
-    if _read_pid() != os.getpid():
-        return
-    try:
-        os.remove(PID_FILE)
-    except OSError:
-        pass
+    _clear_pid_file(PID_FILE)
 
 
 def _pythonw():
     exe = sys.executable
     quiet = os.path.join(os.path.dirname(exe), "pythonw.exe")
     return quiet if os.path.isfile(quiet) else exe
+
+
+LOCAL_LOGO = "lust_small.png"
+
+
+def ensure_local_logo(folder=None):
+    """Keep a copy of the small-image source beside the bridge."""
+    folder = folder or os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(folder, LOCAL_LOGO)
+    if os.path.isfile(path):
+        return path
+
+    url = normalize_logo_url(LOGO_URL)
+    if not url or url.startswith("mp:"):
+        return ""
+
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "lust-discord-presence/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = response.read()
+    except Exception as exc:
+        print(f"could not download {LOCAL_LOGO}: {exc}", file=sys.stderr)
+        return ""
+
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        print(f"{LOCAL_LOGO}: not a PNG, nothing saved", file=sys.stderr)
+        return ""
+    try:
+        with open(path, "wb") as fh:
+            fh.write(data)
+    except OSError as exc:
+        print(f"could not save {LOCAL_LOGO}: {exc}", file=sys.stderr)
+        return ""
+    print(f"downloaded: {path}")
+    return path
 
 
 def _startup_entry():
@@ -686,6 +751,86 @@ def _stop_recorded():
     except OSError:
         pass
     return pid
+
+
+def _acquire_watch_lock():
+    global _WATCH_MUTEX
+    _WATCH_MUTEX = _KERNEL32.CreateMutexW(None, False, "Local\\LustDiscordPresenceWatch")
+    if not _WATCH_MUTEX:
+        return True
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def _is_active(state):
+    if not state or state.get("active") is False:
+        return False
+    try:
+        updated = float(state.get("updated") or 0)
+    except (TypeError, ValueError):
+        return False
+    return updated > 0 and time.time() - updated <= STALE_AFTER
+
+
+def watch():
+    """Start the bridge from this directory as soon as the Lua publishes."""
+    if not _acquire_watch_lock():
+        print("another watcher is already running", file=sys.stderr)
+        return 0
+
+    _write_pid_file(WATCH_PID_FILE)
+    script = os.path.abspath(__file__)
+    child = None
+    last_active = 0.0
+    next_spawn = 0.0
+    store = None
+    last_lookup = 0.0
+    print("watching for an active presence to start the bridge ...")
+
+    while True:
+        now = time.time()
+        if store is None or not os.path.isfile(store):
+            if now - last_lookup >= 5.0:
+                last_lookup = now
+                store = find_store()
+        state = load_state(store) if store and os.path.isfile(store) else None
+
+        if _is_active(state):
+            last_active = now
+            if child is None or child.poll() is not None:
+                child = None
+                if now >= next_spawn:
+                    child = subprocess.Popen(
+                        [_pythonw(), script],
+                        creationflags=(subprocess.DETACHED_PROCESS
+                                       | subprocess.CREATE_NEW_PROCESS_GROUP),
+                        close_fds=True,
+                    )
+                    next_spawn = now + WATCH_RETRY_SECONDS
+                    print("started bridge")
+        elif child is not None and child.poll() is None:
+            if now - last_active >= WATCH_IDLE_GRACE:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                child = None
+                print("stopped bridge")
+
+        time.sleep(2)
+
+
+def _stop_watch():
+    pid = _read_pid_file(WATCH_PID_FILE)
+    if pid:
+        try:
+            if _is_python(pid):
+                os.kill(pid, signal.SIGTERM)
+                print(f"stopped watcher (pid {pid})")
+                time.sleep(0.3)
+        except OSError:
+            pass
+    _remove_pid_file(WATCH_PID_FILE)
 
 
 def _legacy_target():
@@ -734,7 +879,7 @@ def install():
         os.makedirs(os.path.dirname(entry), exist_ok=True)
         content = (
             'Set sh = CreateObject("WScript.Shell")\r\n'
-            f'sh.Run """{_pythonw()}"" ""{target}""", 0, False\r\n'
+            f'sh.Run """{_pythonw()}"" ""{target}"" --watch", 0, False\r\n'
         )
         with open(entry, "w", encoding="utf-8", newline="") as fh:
             fh.write(content)
@@ -742,6 +887,7 @@ def install():
         print(f"install failed: {exc}", file=sys.stderr)
         return 1
 
+    ensure_local_logo(data_dir)
     print(f"installed: {target}")
     if os.path.isfile(logo_target):
         print(f"logo: {logo_target}")
@@ -749,15 +895,16 @@ def install():
 
     # A copy from a previous install would ignore the freshly copied file, so
     # stop it first (Discord drops its activity when the pipe closes).
+    _stop_watch()
     _stop_recorded()
     _remove_legacy(target)
 
     subprocess.Popen(
-        [_pythonw(), target],
+        [_pythonw(), target, "--watch"],
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         close_fds=True,
     )
-    print("bridge started in the background (dormant until the Lua script runs)")
+    print("watcher started: the bridge launches from here when the Lua script runs")
     return 0
 
 
@@ -772,6 +919,7 @@ def uninstall():
     else:
         print("no autoload entry found")
 
+    _stop_watch()
     _stop_recorded()
 
     data_dir = find_data_dir()
@@ -804,6 +952,8 @@ def main():
         print("another rpc_bridge.py is already running", file=sys.stderr)
         return 0
     _write_pid()
+
+    ensure_local_logo()
 
     logo = resolve_logo()
     game_logo = resolve_cs2_logo()
@@ -890,6 +1040,11 @@ if __name__ == "__main__":
         sys.exit(install())
     if "--uninstall" in sys.argv:
         sys.exit(uninstall())
+    if "--watch" in sys.argv:
+        try:
+            sys.exit(watch())
+        except KeyboardInterrupt:
+            sys.exit(0)
     try:
         sys.exit(main())
     except KeyboardInterrupt:
